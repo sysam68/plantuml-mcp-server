@@ -2,8 +2,16 @@ import { createHash } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 
-const CLIENT = 'mcp-dcs-plantuml';
+const INTERACTIVE_CLIENTS = [
+  'mcp-dcs-plantuml', // legacy migration client
+  'anthropic-claude',
+  'openai-chatgpt',
+  'mcp-inspector',
+] as const;
 const SCOPE = 'plantuml:render';
+const REQUIRED_GROUP = 'users';
+const MAX_TOKEN_LIFETIME_SECONDS = 60 * 60;
+const CLOCK_SKEW_SECONDS = 60;
 const AUDIENCES = [
   'https://mcp-servers.fmpn.fr/plantuml/api/mcp',
   'https://mcp-servers.shared.mpn/plantuml/api/mcp',
@@ -97,7 +105,7 @@ export class ResourceAuthorization {
         this.jwks = createRemoteJWKSet(uri, { timeoutDuration: 5000 });
       }
       const { payload } = await jwtVerify(match[1], this.jwks, {
-        issuer: this.issuer, audience: this.audiences, algorithms: ['RS256', 'ES256'], requiredClaims: ['exp', 'jti'],
+        issuer: this.issuer, audience: this.audiences, algorithms: ['RS256', 'ES256'], requiredClaims: ['exp', 'iat', 'nbf', 'jti'],
       });
       const audiences = typeof payload.aud === 'string'
         ? [payload.aud]
@@ -106,14 +114,23 @@ export class ResourceAuthorization {
           : [];
       if (typeof payload.jti !== 'string' || !payload.jti.trim()) return denied(401, 'missing_token_id');
       if (!audiences.some((audience) => this.audiences!.includes(audience))) return denied(401, 'audience_mismatch');
-      const client = payload.client_id ?? payload.azp;
+      if (typeof payload.iat !== 'number' || typeof payload.nbf !== 'number' || typeof payload.exp !== 'number' ||
+          payload.iat > payload.nbf + CLOCK_SKEW_SECONDS || payload.nbf > payload.exp ||
+          payload.exp - payload.iat > MAX_TOKEN_LIFETIME_SECONDS + CLOCK_SKEW_SECONDS) return denied(401, 'invalid_token_lifetime');
+      const clientId = payload.client_id;
+      const authorizedParty = payload.azp;
+      const client = clientId ?? authorizedParty;
       const scopes = normalizeScopes(payload);
       if (typeof payload.sub !== 'string' || !payload.sub.trim()) return denied(403, 'missing_subject');
-      if (client !== CLIENT || (payload.client_id !== undefined && payload.client_id !== CLIENT) ||
-          (payload.azp !== undefined && payload.azp !== CLIENT)) return denied(403, 'client_mismatch');
+      if (typeof client !== 'string' || !INTERACTIVE_CLIENTS.includes(client as typeof INTERACTIVE_CLIENTS[number]) ||
+          (clientId !== undefined && clientId !== client) || (authorizedParty !== undefined && authorizedParty !== client)) {
+        return denied(403, 'client_mismatch');
+      }
+      if (!Array.isArray(payload.groups) || !payload.groups.every((group) => typeof group === 'string')) return denied(403, 'invalid_groups_claim');
+      if (!payload.groups.includes(REQUIRED_GROUP)) return denied(403, 'required_group_missing');
       if (!scopes) return denied(403, 'invalid_scope_claim');
       if (!scopes.includes(SCOPE)) return denied(403, 'required_scope_missing');
-      return { status: 200, principal: createHash('sha256').update(JSON.stringify([payload.sub, CLIENT])).digest('hex') };
+      return { status: 200, principal: createHash('sha256').update(JSON.stringify([payload.sub, client])).digest('hex') };
     } catch {
       return denied(401, 'token_verification_failed');
     }

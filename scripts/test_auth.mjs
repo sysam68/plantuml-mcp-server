@@ -58,11 +58,10 @@ test('OIDC protects every MCP request and binds sessions to their subject', asyn
   const token = async (overrides = {}, options = {}) => {
     const claims = { sub: 'human-a', client_id: 'mcp-dcs-plantuml', groups: ['users'], scope: 'plantuml:render', ...overrides };
     return new SignJWT(claims).setProtectedHeader({ alg: 'RS256', kid: 'test-key' }).setIssuer(options.issuer ?? issuer)
-      .setAudience(options.audience ?? audience).setJti('test-id').setExpirationTime(options.expires ?? '5m').sign(privateKey);
+      .setAudience(options.audience ?? audience).setIssuedAt(options.issuedAt ?? '0s').setNotBefore(options.notBefore ?? '0s')
+      .setJti('test-id').setExpirationTime(options.expires ?? '5m').sign(privateKey);
   };
   const valid = await token();
-  const validWithoutGroups = await token({ groups: undefined });
-  const validWithUnrelatedGroup = await token({ groups: ['guests'] });
   const validAudienceArray = await token({}, { audience: [audience, 'https://secondary.example.test/resource'] });
   const validInternalAudience = await token({}, { audience: internalAudience });
   const missingJti = await new SignJWT({ sub: 'human-a', client_id: 'mcp-dcs-plantuml', groups: ['users'], scope: 'plantuml:render' })
@@ -86,8 +85,9 @@ test('OIDC protects every MCP request and binds sessions to their subject', asyn
   }
   assert.equal((await rpc(validAudienceArray, initialize)).status, 200);
   assert.equal((await rpc(validInternalAudience, initialize)).status, 200);
-  assert.equal((await rpc(validWithoutGroups, initialize)).status, 200);
-  assert.equal((await rpc(validWithUnrelatedGroup, initialize)).status, 200);
+  for (const client_id of ['mcp-dcs-plantuml', 'anthropic-claude', 'openai-chatgpt', 'mcp-inspector']) {
+    assert.equal((await rpc(await token({ client_id }), initialize)).status, 200, client_id);
+  }
   for (const claims of [
     { scope: ['plantuml:render'] },
     { scope: undefined, scp: 'plantuml:render' },
@@ -98,8 +98,13 @@ test('OIDC protects every MCP request and binds sessions to their subject', asyn
   }
   for (const claims of [
     { client_id: 'wrong' },
+    { client_id: 'mcp-plantuml' },
+    { client_id: 'anthropic-claude', azp: 'openai-chatgpt' },
     { scope: 'other' },
     { sub: '' },
+    { groups: undefined },
+    { groups: ['guests'] },
+    { groups: 'users' },
     { scope: undefined },
     { scope: ['plantuml:render', 1] },
     { scope: undefined, scp: ['plantuml:render', 1] },
@@ -108,6 +113,7 @@ test('OIDC protects every MCP request and binds sessions to their subject', asyn
   ]) {
     assert.equal((await rpc(await token(claims), initialize)).status, 403);
   }
+  assert.equal((await rpc(await token({}, { expires: '2h' }), initialize)).status, 401);
   const initialized = await rpc(valid, initialize);
   assert.equal(initialized.status, 200);
   const session = initialized.headers.get('mcp-session-id');
